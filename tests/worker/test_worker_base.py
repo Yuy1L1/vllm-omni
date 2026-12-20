@@ -19,6 +19,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 from vllm.config import CUDAGraphMode
+from vllm.tracing import startup_timing
 
 import vllm_omni.worker.base as base
 from vllm_omni.worker.base import OmniGPUWorkerBase
@@ -108,6 +109,20 @@ def test_determine_available_memory_profiling_path(monkeypatch):
 
     profiled = 10 * GIB + 2 * GIB + 1 * GIB
     assert out == 30 * GIB - profiled
+
+
+def test_determine_available_memory_has_one_profile_timing_boundary(monkeypatch):
+    worker = _make_worker(requested_memory=30 * GIB, model_memory_usage=10 * GIB)
+    monkeypatch.setattr(base, "memory_profiling", _fake_memory_profiling(non_torch=1 * GIB, torch_peak=2 * GIB))
+
+    startup_timing.start(rank=0)
+    try:
+        OmniGPUWorkerBase.determine_available_memory(worker)
+    finally:
+        report = startup_timing.dump()
+
+    assert report is not None
+    assert [phase["name"] for phase in report["phases"]] == ["Profile model"]
 
 
 def test_determine_available_memory_populates_total_consumed(monkeypatch):

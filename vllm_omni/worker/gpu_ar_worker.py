@@ -183,13 +183,17 @@ class GPUARWorker(OmniWorkerMixin, OmniGPUWorkerBase):
         )
         return result
 
-    def compile_or_warm_up_model(self):
+    @instrument(span_name="Omni AR kernel warmup")
+    def _warm_up_omni_kernels(self):
         # Runs before the upstream warmup so the prefill fused-MoE configs, the
         # Triton attention prefill kernel and the seeded-sampling Triton kernel
         # are compiled before vLLM activates its JIT monitor (#9069).
         warm_up_moe_prefill_kernels(self)
         warm_up_triton_attention_prefill(self)
         register_top_k_top_p_warmup(self)
+
+    def compile_or_warm_up_model(self):
+        self._warm_up_omni_kernels()
         return super().compile_or_warm_up_model()
 
     def handle_sleep_task(self, task: OmniSleepTask | dict) -> OmniACK | None:

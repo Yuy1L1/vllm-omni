@@ -7,6 +7,7 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
+from vllm.tracing import startup_timing
 
 from vllm_omni.worker import gpu_ar_worker, sampler_warmup
 from vllm_omni.worker.base import OmniGPUWorkerBase
@@ -108,3 +109,30 @@ def test_ar_worker_registers_sampler_warmup_before_upstream_kernel_warmup(monkey
     GPUARWorker.compile_or_warm_up_model(object.__new__(GPUARWorker))
 
     assert calls == ["moe_prefill", "triton_attention", "sampler", "upstream"]
+
+
+def test_ar_owned_kernel_warmup_has_one_timing_boundary(monkeypatch):
+    monkeypatch.setattr(gpu_ar_worker, "warm_up_moe_prefill_kernels", lambda worker: None)
+    monkeypatch.setattr(gpu_ar_worker, "warm_up_triton_attention_prefill", lambda worker: None)
+    monkeypatch.setattr(gpu_ar_worker, "register_top_k_top_p_warmup", lambda worker: None)
+
+    startup_timing.start(rank=0)
+    try:
+        GPUARWorker._warm_up_omni_kernels(object.__new__(GPUARWorker))
+    finally:
+        report = startup_timing.dump()
+
+    assert report is not None
+    assert [phase["name"] for phase in report["phases"]] == ["Omni AR kernel warmup"]
+
+
+def test_ar_owned_kernel_warmup_does_not_start_timing_when_disabled(monkeypatch):
+    calls = []
+    monkeypatch.setattr(gpu_ar_worker, "warm_up_moe_prefill_kernels", lambda worker: calls.append("moe"))
+    monkeypatch.setattr(gpu_ar_worker, "warm_up_triton_attention_prefill", lambda worker: calls.append("triton"))
+    monkeypatch.setattr(gpu_ar_worker, "register_top_k_top_p_warmup", lambda worker: calls.append("sampler"))
+
+    GPUARWorker._warm_up_omni_kernels(object.__new__(GPUARWorker))
+
+    assert calls == ["moe", "triton", "sampler"]
+    assert startup_timing.dump() is None

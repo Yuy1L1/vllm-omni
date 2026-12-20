@@ -16,6 +16,7 @@ import torch
 from vllm import envs
 from vllm.config import CUDAGraphMode, set_current_vllm_config
 from vllm.logger import init_logger
+from vllm.tracing import instrument
 from vllm.utils.mem_utils import MemoryProfilingResult, format_gib, memory_profiling
 from vllm.v1.worker.gpu_worker import Worker as GPUWorker
 
@@ -405,6 +406,7 @@ class OmniGPUWorkerBase(GPUWorker):
         else:
             self.profiler.stop()
 
+    @instrument(span_name="Profile model")
     @torch.inference_mode()
     def determine_available_memory(self) -> int:
         """Device-level GPU memory profiling for the KV cache budget.
