@@ -1533,6 +1533,7 @@ def launch_headless_diffusion_replica(
         omni_coordinator_address=response.coordinator_router_address,
         omni_stage_id=stage_id,
         omni_replica_id=response.replica_id,
+        omni_startup_timing_root=get_startup_timing_root(),
     )
     logger.info(
         "[Headless] Diffusion replica id=%d for stage %d is up (coord=%s)",
@@ -1824,6 +1825,7 @@ def launch_diffusion_stage_replica(
                 omni_coordinator_address=omni_coordinator_address,
                 omni_stage_id=metadata.stage_id,
                 omni_replica_id=replica_id,
+                omni_startup_timing_root=get_startup_timing_root(),
             )
         omni_master_server.release_route_port_reservations(
             metadata.stage_id,

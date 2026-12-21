@@ -23,6 +23,7 @@ import torch
 from torch.profiler import record_function
 from vllm.config import LoadConfig, VllmConfig
 from vllm.logger import init_logger
+from vllm.tracing import startup_timing
 from vllm.utils.mem_utils import DeviceMemoryProfiler, GiB_bytes, format_gib
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 
@@ -704,27 +705,28 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                 raise ValueError("Attention strategies require the shared transformer compiler")
 
         # Apply torch.compile if not in eager mode
-        if not self.od_config.enforce_eager:
-            if current_omni_platform.supports_torch_inductor():
-                if hasattr(self.pipeline, "setup_compile"):
-                    try:
-                        self.pipeline.setup_compile()
-                    except Exception as exc:
-                        logger.warning(
-                            "Model runner: setup_compile() failed (%s); running without compile.",
-                            exc,
-                        )
-                else:
-                    if active_strategy:
-                        for attr_name in self.pipeline.attention_strategy_components:
-                            self._compile_transformer(attr_name)
+        with startup_timing.phase("Compile/warmup"):
+            if not self.od_config.enforce_eager:
+                if current_omni_platform.supports_torch_inductor():
+                    if hasattr(self.pipeline, "setup_compile"):
+                        try:
+                            self.pipeline.setup_compile()
+                        except Exception as exc:
+                            logger.warning(
+                                "Model runner: setup_compile() failed (%s); running without compile.",
+                                exc,
+                            )
                     else:
-                        self._compile_pipeline_transformers()
-            else:
-                logger.warning(
-                    "Model runner: Platform %s does not support torch inductor, skipping torch.compile.",
-                    current_omni_platform.get_torch_device(),
-                )
+                        if active_strategy:
+                            for attr_name in self.pipeline.attention_strategy_components:
+                                self._compile_transformer(attr_name)
+                        else:
+                            self._compile_pipeline_transformers()
+                else:
+                    logger.warning(
+                        "Model runner: Platform %s does not support torch inductor, skipping torch.compile.",
+                        current_omni_platform.get_torch_device(),
+                    )
 
         if active_strategy and not self.od_config.enforce_eager:
             runners = [runner for _, runner in iter_attention_strategy_runners(self.pipeline)]

@@ -13,6 +13,7 @@ import asyncio
 import contextlib
 import multiprocessing.connection
 import signal
+import uuid
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
@@ -47,6 +48,11 @@ from vllm_omni.distributed.omni_connectors.utils.serialization import (
 from vllm_omni.distributed.omni_coordinator import OmniCoordClientForStage
 from vllm_omni.engine.stage_init_deadline import wait_for_engine_startup_with_deadline
 from vllm_omni.engine.stage_init_utils import set_death_signal
+from vllm_omni.engine.startup_timing_config import (
+    build_startup_timing_dir,
+    configure_process_startup_timing,
+    get_startup_timing_root,
+)
 from vllm_omni.errors import client_error_metadata
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.metrics.utils import diffusion_exception_metrics
@@ -756,6 +762,8 @@ class StageDiffusionProc:
         omni_coordinator_address: str | None = None,
         omni_stage_id: int | None = None,
         omni_replica_id: int = 0,
+        omni_startup_timing_root: str | None = None,
+        omni_startup_launch_id: str | None = None,
     ) -> None:
         """Entry point for the diffusion subprocess.
 
@@ -788,6 +796,15 @@ class StageDiffusionProc:
         # applied again before the engine is constructed.
         load_omni_general_plugins()
 
+        configure_process_startup_timing(
+            build_startup_timing_dir(
+                omni_startup_timing_root,
+                stage_id=omni_stage_id,
+                replica_id=omni_replica_id,
+                launch_id=omni_startup_launch_id,
+            )
+        )
+
         proc = cls(model, od_config)
         coord_client: OmniCoordClientForStage | None = None
         handshake_ctx: zmq.Context | None = None
@@ -802,6 +819,12 @@ class StageDiffusionProc:
             response_address = addresses.outputs[0]
 
             proc.initialize()
+            if proc._engine is not None:
+                proc._engine.executor.collective_rpc(
+                    method="dump_startup_timing",
+                    unique_reply_rank=0,
+                    exec_all_ranks=True,
+                )
 
             cls._send_startup_ready(
                 handshake_socket,
@@ -875,8 +898,11 @@ class StageDiffusionProcManager:
         omni_coordinator_address: str | None = None,
         omni_stage_id: int | None = None,
         omni_replica_id: int = 0,
+        omni_startup_timing_root: str | None = None,
     ) -> None:
         self.uses_multiproc = DiffusionExecutor.get_class(od_config).uses_multiproc
+        startup_timing_root = omni_startup_timing_root or get_startup_timing_root()
+        startup_timing_launch_id = uuid.uuid4().hex
         handshake_address = handshake_address or get_open_zmq_ipc_path()
         addresses = addresses or EngineZmqAddresses(
             inputs=[get_open_zmq_ipc_path()],
@@ -902,6 +928,8 @@ class StageDiffusionProcManager:
                 "omni_coordinator_address": omni_coordinator_address,
                 "omni_stage_id": omni_stage_id,
                 "omni_replica_id": omni_replica_id,
+                "omni_startup_timing_root": startup_timing_root,
+                "omni_startup_launch_id": startup_timing_launch_id,
             },
         )
         self.proc = proc
@@ -935,10 +963,13 @@ class StageDiffusionProcManager:
         omni_coordinator_address: str | None,
         omni_stage_id: int,
         omni_replica_id: int,
+        omni_startup_timing_root: str | None = None,
     ) -> StageDiffusionProcManager:
         """Launch a headless diffusion backend that connects to head-owned sockets."""
         self = cls.__new__(cls)
         self.uses_multiproc = DiffusionExecutor.get_class(od_config).uses_multiproc
+        startup_timing_root = omni_startup_timing_root or get_startup_timing_root()
+        startup_timing_launch_id = uuid.uuid4().hex
         ctx = get_mp_context()
         proc = ctx.Process(
             target=StageDiffusionProc.run_diffusion_proc,
@@ -952,6 +983,8 @@ class StageDiffusionProcManager:
                 "omni_coordinator_address": omni_coordinator_address,
                 "omni_stage_id": omni_stage_id,
                 "omni_replica_id": omni_replica_id,
+                "omni_startup_timing_root": startup_timing_root,
+                "omni_startup_launch_id": startup_timing_launch_id,
             },
         )
         proc.start()

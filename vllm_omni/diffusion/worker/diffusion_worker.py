@@ -33,6 +33,7 @@ from vllm.distributed.device_communicators.shm_broadcast import MessageQueue
 from vllm.distributed.parallel_state import get_ep_group, get_tp_group
 from vllm.logger import configure_logging, init_logger
 from vllm.profiler.wrapper import CudaProfilerWrapper, WorkerProfiler
+from vllm.tracing import instrument, startup_timing
 from vllm.utils.import_utils import resolve_obj_by_qualname
 from vllm.utils.mem_utils import GiB_bytes, MemorySnapshot, format_gib, memory_profiling
 from vllm.utils.system_utils import decorate_logs, set_process_title
@@ -479,6 +480,9 @@ class DiffusionWorker:
         distributed_init_method: str | None = None,
         set_proc_title: bool = True,
     ):
+        self._startup_timing_enabled = bool(os.environ.get("VLLM_STARTUP_TIMING_DIR"))
+        if self._startup_timing_enabled:
+            startup_timing.start(rank)
         self.distributed_init_method = distributed_init_method
         self.local_rank = local_rank
         self.rank = rank
@@ -516,16 +520,17 @@ class DiffusionWorker:
                 self.init_device()
             device_initialized = True
 
-            model_runner_cls = DiffusionEngine.resolve_model_runner_class(
-                engine_backend=getattr(self.od_config, "engine_backend", None),
-                diffusion_model_runner_cls=getattr(self.od_config, "diffusion_model_runner_cls", None),
-            )
-            self.model_runner = model_runner_cls(
-                vllm_config=self.vllm_config,
-                od_config=self.od_config,
-                device=self.device,
-            )
-            self.profiler: WorkerProfiler | None = self._create_profiler()
+            with startup_timing.phase("Initialize model"):
+                model_runner_cls = DiffusionEngine.resolve_model_runner_class(
+                    engine_backend=getattr(self.od_config, "engine_backend", None),
+                    diffusion_model_runner_cls=getattr(self.od_config, "diffusion_model_runner_cls", None),
+                )
+                self.model_runner = model_runner_cls(
+                    vllm_config=self.vllm_config,
+                    od_config=self.od_config,
+                    device=self.device,
+                )
+                self.profiler: WorkerProfiler | None = self._create_profiler()
             if not skip_load_model:
                 self.load_model(load_format=self.od_config.diffusion_load_format)
                 self._init_weight_transfer_engine()
@@ -548,6 +553,11 @@ class DiffusionWorker:
                 clear_process_weight_stack(owner=self)
             raise
         logger.info(f"Worker {self.rank}: Initialization complete.")
+
+    def dump_startup_timing(self) -> None:
+        """Finish the upstream timing report after engine startup warmup."""
+        if self._startup_timing_enabled:
+            startup_timing.dump()
 
     def _init_weight_transfer_engine(self) -> None:
         """Create the WTE after the current pipeline has been materialized."""
@@ -578,6 +588,7 @@ class DiffusionWorker:
 
                 self.weight_transfer_engine.cpu_group = get_world_group().cpu_group
 
+    @instrument(span_name="Init device")
     def init_device(self) -> None:
         """Initialize the device and distributed environment."""
         world_size = self.od_config.num_gpus
@@ -833,6 +844,7 @@ class DiffusionWorker:
             os.makedirs(os.path.dirname(cache_path), exist_ok=True)
             tuner.save_configs(cache_path)
 
+    @instrument(span_name="Load model")
     def load_model(self, load_format: str = "default", custom_pipeline_name: str | None = None, **kwargs) -> None:
         """Load the diffusion model using DiffusionModelRunner."""
         from vllm_omni.distributed.weight_sharing.worker_session import (
@@ -933,6 +945,7 @@ class DiffusionWorker:
             self.model_runner.get_kv_cache_spec,
         )
 
+    @instrument(span_name="Profile model")
     def determine_available_kv_memory(self, profile_requests: list[OmniDiffusionRequest]) -> list[int]:
         """Profile and return each rank's safe Diffusion KV memory budget."""
 
@@ -1003,6 +1016,7 @@ class DiffusionWorker:
             )
         ]
 
+    @instrument(span_name="Allocate KV cache")
     def set_kv_cache_configs(
         self,
         kv_cache_configs: list[KVCacheConfig],
@@ -1326,6 +1340,7 @@ class DiffusionWorker:
             runner.set_warmup(active)
         return self.attention_strategy_status()
 
+    @instrument(span_name="Warmup")
     def execute_model(
         self,
         req: OmniDiffusionRequest | list[NewRequestData],
@@ -1390,6 +1405,7 @@ class DiffusionWorker:
             return {"dp_rank": get_data_parallel_rank(), "output": output}
         return output
 
+    @instrument(span_name="Warmup")
     def execute_model_batch(
         self, scheduler_output: DiffusionSchedulerOutput, od_config: OmniDiffusionConfig
     ) -> BatchRunnerOutput:
