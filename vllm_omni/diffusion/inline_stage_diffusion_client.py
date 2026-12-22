@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from typing import TYPE_CHECKING, Any
@@ -28,6 +29,11 @@ from vllm_omni.diffusion.diffusion_engine import DiffusionEngine
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.engine.stage_client import StageClientBase
 from vllm_omni.engine.stage_init_utils import StageMetadata
+from vllm_omni.engine.startup_timing_config import (
+    build_startup_timing_dir,
+    get_startup_timing_root,
+    scoped_process_startup_timing,
+)
 from vllm_omni.errors import client_error_metadata
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams, OmniInteractionPrompt
 from vllm_omni.metrics.utils import DIFFUSION_METRICS_ONLY_REQUEST_ID, diffusion_exception_metrics
@@ -68,7 +74,22 @@ class InlineStageDiffusionClient(StageClientBase):
         self.engine_input_source = metadata.engine_input_source
 
         self._enrich_config()
-        self._engine = DiffusionEngine.make_engine(self.od_config)
+        startup_timing_dir = build_startup_timing_dir(
+            get_startup_timing_root(),
+            stage_id=self.stage_id,
+            replica_id=self.replica_id,
+            launch_id=uuid.uuid4().hex,
+        )
+        with scoped_process_startup_timing(startup_timing_dir):
+            self._engine = DiffusionEngine.make_engine(self.od_config)
+            if startup_timing_dir is not None:
+                # make_engine() returns only after the engine's startup dummy
+                # run and graph warmup. Dump exactly once at that boundary.
+                self._engine.executor.collective_rpc(
+                    method="dump_startup_timing",
+                    unique_reply_rank=0,
+                    exec_all_ranks=True,
+                )
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="inline-diffusion")
 
         self._output_queue: asyncio.Queue[OmniRequestOutput] = asyncio.Queue()

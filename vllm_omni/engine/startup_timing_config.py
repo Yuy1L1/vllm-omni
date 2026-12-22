@@ -11,9 +11,14 @@ an isolated, attributable output directory before the engine is constructed.
 from __future__ import annotations
 
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
+from threading import RLock
 
 VLLM_STARTUP_TIMING_DIR = "VLLM_STARTUP_TIMING_DIR"
+_MISSING = object()
+_STARTUP_TIMING_SCOPE_LOCK = RLock()
 
 
 def get_startup_timing_root() -> str | None:
@@ -52,6 +57,10 @@ def configure_process_startup_timing(report_dir: str | os.PathLike[str] | None) 
         return
 
     os.environ[VLLM_STARTUP_TIMING_DIR] = str(report_dir)
+    _validate_startup_timing()
+
+
+def _validate_startup_timing() -> None:
     try:
         from vllm.tracing import startup_timing
     except ImportError as exc:
@@ -61,11 +70,49 @@ def configure_process_startup_timing(report_dir: str | os.PathLike[str] | None) 
             "setting VLLM_STARTUP_TIMING_DIR."
         ) from exc
 
-    missing = [
-        name for name in ("start", "phase", "dump") if not callable(getattr(startup_timing, name, None))
-    ]
+    missing = [name for name in ("start", "phase", "dump") if not callable(getattr(startup_timing, name, None))]
     if missing:
         raise RuntimeError(
             "Omni startup timing requires vLLM #74339; the loaded vLLM "
             f"startup_timing module is missing: {', '.join(missing)}"
         )
+
+
+@contextmanager
+def scoped_process_startup_timing(report_dir: str | os.PathLike[str] | None) -> Iterator[None]:
+    """Temporarily expose an attributed report directory to the collector.
+
+    Inline diffusion runs in the frontend process, while the upstream
+    collector reads its output directory from both ``os.environ`` and the
+    possibly cached ``vllm.envs`` module. Keep that state scoped to engine
+    construction and the post-warmup dump, then restore it before the
+    frontend handles requests. The lock protects the collector's process-local
+    state if two inline stages are initialized concurrently.
+    """
+    if report_dir is None:
+        yield
+        return
+
+    import vllm.envs as vllm_envs
+
+    report_dir = str(report_dir)
+    with _STARTUP_TIMING_SCOPE_LOCK:
+        previous_env = os.environ.get(VLLM_STARTUP_TIMING_DIR, _MISSING)
+        previous_module_value = vllm_envs.__dict__.get(VLLM_STARTUP_TIMING_DIR, _MISSING)
+        os.environ[VLLM_STARTUP_TIMING_DIR] = report_dir
+        # vLLM may have cached the lazy environment lookup. An explicit,
+        # process-local module value makes the upstream collector see this
+        # launch without disabling or mutating the global env cache.
+        vllm_envs.__dict__[VLLM_STARTUP_TIMING_DIR] = report_dir
+        try:
+            _validate_startup_timing()
+            yield
+        finally:
+            if previous_env is _MISSING:
+                os.environ.pop(VLLM_STARTUP_TIMING_DIR, None)
+            else:
+                os.environ[VLLM_STARTUP_TIMING_DIR] = str(previous_env)
+            if previous_module_value is _MISSING:
+                vllm_envs.__dict__.pop(VLLM_STARTUP_TIMING_DIR, None)
+            else:
+                vllm_envs.__dict__[VLLM_STARTUP_TIMING_DIR] = previous_module_value
